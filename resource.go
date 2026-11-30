@@ -1,224 +1,60 @@
+// Copyright 2017 Santhosh Kumar Tekuri. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 package jsonschema
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 )
 
 type resource struct {
-	url          string // base url of resource. can be empty
-	floc         string // fragment with json-pointer from root resource
-	doc          interface{}
-	draft        *Draft
-	subresources map[string]*resource // key is floc. only applicable for root resource
-	schema       *Schema
+	url     string
+	doc     interface{}
+	draft   *Draft
+	schemas map[string]*Schema
 }
 
-func (r *resource) String() string {
-	return r.url + r.floc
-}
-
-func newResource(url string, doc interface{}) (*resource, error) {
-	var err error
-	if strings.IndexByte(url, '#') != -1 {
-		panic(fmt.Sprintf("BUG: newResource(%q)", url))
-	}
-	url, err = toAbs(url)
-	if err != nil {
+// DecodeJSON decodes json document from r.
+//
+// Note that number is decoded into json.Number instead of as a float64
+func DecodeJSON(r io.Reader) (interface{}, error) {
+	decoder := json.NewDecoder(r)
+	decoder.UseNumber()
+	var doc interface{}
+	if err := decoder.Decode(&doc); err != nil {
 		return nil, err
+	}
+	if t, _ := decoder.Token(); t != nil {
+		return nil, fmt.Errorf("invalid character %v after top-level value", t)
+	}
+	return doc, nil
+}
+
+func newResource(base string, r io.Reader) (*resource, error) {
+	if strings.IndexByte(base, '#') != -1 {
+		panic(fmt.Sprintf("BUG: newResource(%q)", base))
+	}
+	doc, err := DecodeJSON(r)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %q failed. Reason: %v", base, err)
 	}
 	return &resource{
-		url:  url,
-		floc: "#",
-		doc:  doc,
-	}, nil
-}
-
-// fillSubschemas fills subschemas in res into r.subresources
-func (r *resource) fillSubschemas(c *Compiler, res *resource) error {
-	if err := c.validateSchema(r, res.doc, res.floc[1:]); err != nil {
-		return err
-	}
-
-	if r.subresources == nil {
-		r.subresources = make(map[string]*resource)
-	}
-	if err := r.draft.listSubschemas(res, r.baseURL(res.floc), r.subresources); err != nil {
-		return err
-	}
-
-	// ensure subresource.url uniqueness
-	url2floc := make(map[string]string)
-	for _, sr := range r.subresources {
-		if sr.url != "" {
-			if floc, ok := url2floc[sr.url]; ok {
-				return fmt.Errorf("jsonschema: %q and %q in %s have same canonical-uri", floc[1:], sr.floc[1:], r.url)
-			}
-			url2floc[sr.url] = sr.floc
-		}
-	}
-
-	return nil
-}
-
-// listResources lists all subresources in res
-func (r *resource) listResources(res *resource) []*resource {
-	var result []*resource
-	prefix := res.floc + "/"
-	for _, sr := range r.subresources {
-		if strings.HasPrefix(sr.floc, prefix) {
-			result = append(result, sr)
-		}
-	}
-	return result
-}
-
-func (r *resource) findResource(url string) *resource {
-	if r.url == url {
-		return r
-	}
-	for _, res := range r.subresources {
-		if res.url == url {
-			return res
-		}
-	}
-	return nil
-}
-
-// resolve fragment f with sr as base
-func (r *resource) resolveFragment(c *Compiler, sr *resource, f string) (*resource, error) {
-	if f == "#" || f == "#/" {
-		return sr, nil
-	}
-
-	// resolve by anchor
-	if !strings.HasPrefix(f, "#/") {
-		// check in given resource
-		for _, anchor := range r.draft.anchors(sr.doc) {
-			if anchor == f[1:] {
-				return sr, nil
-			}
-		}
-
-		// check in subresources that has same base url
-		prefix := sr.floc + "/"
-		for _, res := range r.subresources {
-			if strings.HasPrefix(res.floc, prefix) && r.baseURL(res.floc) == sr.url {
-				for _, anchor := range r.draft.anchors(res.doc) {
-					if anchor == f[1:] {
-						return res, nil
-					}
-				}
-			}
-		}
-		return nil, nil
-	}
-
-	// resolve by ptr
-	floc := sr.floc + f[1:]
-	if res, ok := r.subresources[floc]; ok {
-		return res, nil
-	}
-
-	// non-standrad location
-	doc := r.doc
-	for _, item := range strings.Split(floc[2:], "/") {
-		item = strings.Replace(item, "~1", "/", -1)
-		item = strings.Replace(item, "~0", "~", -1)
-		item, err := url.PathUnescape(item)
-		if err != nil {
-			return nil, err
-		}
-		switch d := doc.(type) {
-		case map[string]interface{}:
-			if _, ok := d[item]; !ok {
-				return nil, nil
-			}
-			doc = d[item]
-		case []interface{}:
-			index, err := strconv.Atoi(item)
-			if err != nil {
-				return nil, err
-			}
-			if index < 0 || index >= len(d) {
-				return nil, nil
-			}
-			doc = d[index]
-		default:
-			return nil, nil
-		}
-	}
-
-	id, err := r.draft.resolveID(r.baseURL(floc), doc)
-	if err != nil {
-		return nil, err
-	}
-	res := &resource{url: id, floc: floc, doc: doc}
-	r.subresources[floc] = res
-	if err := r.fillSubschemas(c, res); err != nil {
-		return nil, err
-	}
-	return res, nil
-}
-
-func (r *resource) baseURL(floc string) string {
-	for {
-		if sr, ok := r.subresources[floc]; ok {
-			if sr.url != "" {
-				return sr.url
-			}
-		}
-		slash := strings.LastIndexByte(floc, '/')
-		if slash == -1 {
-			break
-		}
-		floc = floc[:slash]
-	}
-	return r.url
-}
-
-// url helpers ---
-
-func toAbs(s string) (string, error) {
-	// if windows absolute file path, convert to file url
-	// because: net/url parses driver name as scheme
-	if runtime.GOOS == "windows" && len(s) >= 3 && s[1:3] == `:\` {
-		s = "file:///" + filepath.ToSlash(s)
-	}
-
-	u, err := url.Parse(s)
-	if err != nil {
-		return "", err
-	}
-	if u.IsAbs() {
-		return s, nil
-	}
-
-	// s is filepath
-	if s, err = filepath.Abs(s); err != nil {
-		return "", err
-	}
-	if runtime.GOOS == "windows" {
-		s = "file:///" + filepath.ToSlash(s)
-	} else {
-		s = "file://" + s
-	}
-	u, err = url.Parse(s) // to fix spaces in filepath
-	return u.String(), err
+		url:     base,
+		doc:     doc,
+		schemas: make(map[string]*Schema)}, nil
 }
 
 func resolveURL(base, ref string) (string, error) {
 	if ref == "" {
 		return base, nil
-	}
-	if strings.HasPrefix(ref, "urn:") {
-		return ref, nil
 	}
 
 	refURL, err := url.Parse(ref)
@@ -226,19 +62,68 @@ func resolveURL(base, ref string) (string, error) {
 		return "", err
 	}
 	if refURL.IsAbs() {
-		return ref, nil
-	}
-
-	if strings.HasPrefix(base, "urn:") {
-		base, _ = split(base)
-		return base + ref, nil
+		return normalize(ref), nil
 	}
 
 	baseURL, err := url.Parse(base)
 	if err != nil {
 		return "", err
 	}
-	return baseURL.ResolveReference(refURL).String(), nil
+	if baseURL.IsAbs() {
+		return normalize(baseURL.ResolveReference(refURL).String()), nil
+	}
+
+	// filepath resolving
+	base, _ = split(base)
+	ref, fragment := split(ref)
+	if ref == "" {
+		return base + fragment, nil
+	}
+	dir, _ := filepath.Split(base)
+	return filepath.Join(dir, ref) + fragment, nil
+}
+
+func (r *resource) resolvePtr(ptr string, b *budget) (string, interface{}, error) {
+	if !strings.HasPrefix(ptr, "#/") {
+		panic(fmt.Sprintf("BUG: resolvePtr(%q)", ptr))
+	}
+	base := r.url
+	p := strings.TrimPrefix(ptr, "#/")
+	doc := r.doc
+	b.spend(len(p))
+	for _, item := range strings.Split(p, "/") {
+		b.spend(1)
+		item = strings.Replace(item, "~1", "/", -1)
+		item = strings.Replace(item, "~0", "~", -1)
+		item, err := url.PathUnescape(item)
+		if err != nil {
+			return "", nil, errors.New("unable to url unscape: " + item)
+		}
+		switch d := doc.(type) {
+		case map[string]interface{}:
+			if id, ok := d[r.draft.id]; ok {
+				if id, ok := id.(string); ok {
+					b.spend(len(base) + len(id))
+					if base, err = resolveURL(base, id); err != nil {
+						return "", nil, err
+					}
+				}
+			}
+			doc = d[item]
+		case []interface{}:
+			index, err := strconv.Atoi(item)
+			if err != nil {
+				return "", nil, fmt.Errorf("invalid $ref %q, reason: %s", ptr, err)
+			}
+			if index < 0 || index >= len(d) {
+				return "", nil, fmt.Errorf("invalid $ref %q, reason: array index outofrange", ptr)
+			}
+			doc = d[index]
+		default:
+			return "", nil, errors.New("invalid $ref " + ptr)
+		}
+	}
+	return base, doc, nil
 }
 
 func split(uri string) (string, string) {
@@ -246,32 +131,113 @@ func split(uri string) (string, string) {
 	if hash == -1 {
 		return uri, "#"
 	}
-	f := uri[hash:]
-	if f == "#/" {
-		f = "#"
-	}
-	return uri[0:hash], f
+	return uri[0:hash], uri[hash:]
 }
 
-func (s *Schema) url() string {
-	u, _ := split(s.Location)
-	return u
+func normalize(url string) string {
+	base, fragment := split(url)
+	if rootFragment(fragment) {
+		fragment = "#"
+	}
+	return base + fragment
 }
 
-func (s *Schema) loc() string {
-	_, f := split(s.Location)
-	return f[1:]
+func rootFragment(fragment string) bool {
+	return fragment == "" || fragment == "#" || fragment == "#/"
 }
 
-func unmarshal(r io.Reader) (interface{}, error) {
-	decoder := json.NewDecoder(r)
-	decoder.UseNumber()
-	var doc interface{}
-	if err := decoder.Decode(&doc); err != nil {
-		return nil, err
+func resolveIDs(draft *Draft, base string, v interface{}, ids map[string]map[string]interface{}, budget *budget) error {
+	budget.enter()
+	defer budget.leave()
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		return nil
 	}
-	if _, err := decoder.Token(); err == nil || err != io.EOF {
-		return nil, fmt.Errorf("invalid character after top-level value")
+	if id, ok := m[draft.id]; ok {
+		id := id.(string)
+		budget.spend(len(base) + len(id))
+		b, err := resolveURL(base, id)
+		if err != nil {
+			return err
+		}
+		base = b
+		ids[base] = m
 	}
-	return doc, nil
+
+	for _, pname := range []string{"not", "additionalProperties"} {
+		if m, ok := m[pname]; ok {
+			if err := resolveIDs(draft, base, m, ids, budget); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, pname := range []string{"allOf", "anyOf", "oneOf"} {
+		if arr, ok := m[pname]; ok {
+			for _, m := range arr.([]interface{}) {
+				if err := resolveIDs(draft, base, m, ids, budget); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	for _, pname := range []string{"definitions", "properties", "patternProperties", "dependencies"} {
+		if props, ok := m[pname]; ok {
+			for _, m := range props.(map[string]interface{}) {
+				if err := resolveIDs(draft, base, m, ids, budget); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if items, ok := m["items"]; ok {
+		switch items := items.(type) {
+		case map[string]interface{}:
+			if err := resolveIDs(draft, base, items, ids, budget); err != nil {
+				return err
+			}
+		case []interface{}:
+			for _, item := range items {
+				if err := resolveIDs(draft, base, item, ids, budget); err != nil {
+					return err
+				}
+			}
+		}
+		if additionalItems, ok := m["additionalItems"]; ok {
+			if additionalItems, ok := additionalItems.(map[string]interface{}); ok {
+				if err := resolveIDs(draft, base, additionalItems, ids, budget); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if draft.version >= 6 {
+		for _, pname := range []string{"propertyNames", "contains"} {
+			if m, ok := m[pname]; ok {
+				if err := resolveIDs(draft, base, m, ids, budget); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if draft.version >= 7 {
+		if iff, ok := m["if"]; ok {
+			if err := resolveIDs(draft, base, iff, ids, budget); err != nil {
+				return err
+			}
+			for _, pname := range []string{"then", "else"} {
+				if m, ok := m[pname]; ok {
+					if err := resolveIDs(draft, base, m, ids, budget); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	return nil
 }

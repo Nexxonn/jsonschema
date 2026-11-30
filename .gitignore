@@ -1,4 +1,5 @@
 .vscode
 .idea
-*.swp
-cmd/jv/jv
+coverage.txt
+vendor
+.bin

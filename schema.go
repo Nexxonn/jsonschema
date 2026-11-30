@@ -1,13 +1,17 @@
+// Copyright 2017 Santhosh Kumar Tekuri. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 package jsonschema
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"hash/maphash"
+	"io"
 	"math/big"
 	"net/url"
-	"sort"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -15,277 +19,228 @@ import (
 
 // A Schema represents compiled version of json-schema.
 type Schema struct {
-	Location string // absolute location
+	limits *Limits
+	// patternCosts holds the matching cost of each compiled pattern when limits apply.
+	patternCosts map[*regexp.Regexp]int
 
-	Draft          *Draft // draft used by schema.
-	meta           *Schema
-	vocab          []string
-	dynamicAnchors []*Schema
+	URL string // absolute url of the resource.
+	Ptr string // json-pointer to schema. always starts with `#`.
 
 	// type agnostic validations
-	Format           string
-	format           func(interface{}) bool
-	Always           *bool // always pass/fail. used when booleans are used as schemas in draft-07.
-	Ref              *Schema
-	RecursiveAnchor  bool
-	RecursiveRef     *Schema
-	DynamicAnchor    string
-	DynamicRef       *Schema
-	dynamicRefAnchor string
-	Types            []string      // allowed types.
-	Constant         []interface{} // first element in slice is constant value. note: slice is used to capture nil constant.
-	Enum             []interface{} // allowed values.
-	enumError        string        // error message for enum fail. captured here to avoid constructing error message every time.
-	Not              *Schema
-	AllOf            []*Schema
-	AnyOf            []*Schema
-	OneOf            []*Schema
-	If               *Schema
-	Then             *Schema // nil, when If is nil.
-	Else             *Schema // nil, when If is nil.
+	format    func(interface{}) bool
+	Format    string
+	Always    *bool         // always pass/fail. used when booleans are used as schemas in draft-07.
+	Ref       *Schema       // reference to actual schema. if not nil, all the remaining fields are ignored.
+	Types     []string      // allowed types.
+	Constant  []interface{} // first element in slice is constant value. note: slice is used to capture nil constant.
+	Enum      []interface{} // allowed values.
+	enumError string        // error message for enum fail. captured here to avoid constructing error message every time.
+	Not       *Schema
+	AllOf     []*Schema
+	AnyOf     []*Schema
+	OneOf     []*Schema
+	If        *Schema
+	Then      *Schema // nil, when If is nil.
+	Else      *Schema // nil, when If is nil.
 
 	// object validations
-	MinProperties         int      // -1 if not specified.
-	MaxProperties         int      // -1 if not specified.
-	Required              []string // list of required properties.
-	Properties            map[string]*Schema
-	PropertyNames         *Schema
-	RegexProperties       bool // property names must be valid regex. used only in draft4 as workaround in metaschema.
-	regexPropertiesFormat func(interface{}) bool
-	PatternProperties     map[Regexp]*Schema
-	AdditionalProperties  interface{}            // nil or bool or *Schema.
-	Dependencies          map[string]interface{} // map value is *Schema or []string.
-	DependentRequired     map[string][]string
-	DependentSchemas      map[string]*Schema
-	UnevaluatedProperties *Schema
+	MinProperties        int      // -1 if not specified.
+	MaxProperties        int      // -1 if not specified.
+	Required             []string // list of required properties.
+	Properties           map[string]*Schema
+	PropertyNames        *Schema
+	RegexProperties      bool // property names must be valid regex. used only in draft4 as workaround in metaschema.
+	PatternProperties    map[*regexp.Regexp]*Schema
+	AdditionalProperties interface{}            // nil or false or *Schema.
+	Dependencies         map[string]interface{} // value is *Schema or []string.
 
 	// array validations
-	MinItems         int // -1 if not specified.
-	MaxItems         int // -1 if not specified.
-	UniqueItems      bool
-	Items            interface{} // nil or *Schema or []*Schema
-	AdditionalItems  interface{} // nil or bool or *Schema.
-	PrefixItems      []*Schema
-	Items2020        *Schema // items keyword reintroduced in draft 2020-12
-	Contains         *Schema
-	ContainsEval     bool // whether any item in an array that passes validation of the contains schema is considered "evaluated"
-	MinContains      int  // 1 if not specified
-	MaxContains      int  // -1 if not specified
-	UnevaluatedItems *Schema
+	MinItems        int // -1 if not specified.
+	MaxItems        int // -1 if not specified.
+	UniqueItems     bool
+	Items           interface{} // nil or *Schema or []*Schema
+	AdditionalItems interface{} // nil or bool or *Schema.
+	Contains        *Schema
 
 	// string validations
 	MinLength        int // -1 if not specified.
 	MaxLength        int // -1 if not specified.
-	Pattern          Regexp
+	Pattern          *regexp.Regexp
 	ContentEncoding  string
 	decoder          func(string) ([]byte, error)
 	ContentMediaType string
 	mediaType        func([]byte) error
-	ContentSchema    *Schema
 
 	// number validators
-	Minimum          *big.Rat
-	ExclusiveMinimum *big.Rat
-	Maximum          *big.Rat
-	ExclusiveMaximum *big.Rat
-	MultipleOf       *big.Rat
+	Minimum          *big.Float
+	ExclusiveMinimum *big.Float
+	Maximum          *big.Float
+	ExclusiveMaximum *big.Float
+	MultipleOf       *big.Float
 
 	// annotations. captured only when Compiler.ExtractAnnotations is true.
 	Title       string
 	Description string
 	Default     interface{}
-	Comment     string
 	ReadOnly    bool
 	WriteOnly   bool
 	Examples    []interface{}
-	Deprecated  bool
 
 	// user defined extensions
-	Extensions map[string]ExtSchema
+	Extensions map[string]interface{}
+	extensions map[string]func(ctx ValidationContext, s interface{}, v interface{}) error
 }
 
-func (s *Schema) String() string {
-	return s.Location
-}
-
-func newSchema(url, floc string, draft *Draft, doc interface{}) *Schema {
-	// fill with default values
-	s := &Schema{
-		Location:      url + floc,
-		Draft:         draft,
-		MinProperties: -1,
-		MaxProperties: -1,
-		MinItems:      -1,
-		MaxItems:      -1,
-		MinContains:   1,
-		MaxContains:   -1,
-		MinLength:     -1,
-		MaxLength:     -1,
-	}
-
-	if doc, ok := doc.(map[string]interface{}); ok {
-		if ra, ok := doc["$recursiveAnchor"]; ok {
-			if ra, ok := ra.(bool); ok {
-				s.RecursiveAnchor = ra
-			}
-		}
-		if da, ok := doc["$dynamicAnchor"]; ok {
-			if da, ok := da.(string); ok {
-				s.DynamicAnchor = da
-			}
-		}
-	}
-	return s
-}
-
-func (s *Schema) hasVocab(name string) bool {
-	if s == nil { // during bootstrap
-		return true
-	}
-	if name == "core" {
-		return true
-	}
-	for _, url := range s.vocab {
-		if url == "https://json-schema.org/draft/2019-09/vocab/"+name {
-			return true
-		}
-		if url == "https://json-schema.org/draft/2020-12/vocab/"+name {
-			return true
-		}
-	}
-	return false
-}
-
-// Validate validates given doc, against the json-schema s.
+// Compile parses json-schema at given url returns, if successful,
+// a Schema object that can be used to match against json.
 //
-// the v must be the raw json value. for number precision
-// unmarshal with json.UseNumber().
-//
-// returns *ValidationError if v does not confirm with schema s.
-// returns InfiniteLoopError if it detects loop during validation.
-// returns InvalidJSONTypeError if it detects any non json value in v.
-func (s *Schema) Validate(v interface{}) (err error) {
-	return s.validateValue(v, "")
+// Returned error can be *SchemaError
+func Compile(ctx context.Context, url string) (*Schema, error) {
+	return NewCompiler().Compile(ctx, url)
 }
 
-func (s *Schema) validateValue(v interface{}, vloc string) (err error) {
+// MustCompile is like Compile but panics if the url cannot be compiled to *Schema.
+// It simplifies safe initialization of global variables holding compiled Schemas.
+func MustCompile(ctx context.Context, url string) *Schema {
+	return NewCompiler().MustCompile(ctx, url)
+}
+
+// CompileString parses and compiles the given schema with given base url.
+func CompileString(ctx context.Context, url, schema string) (*Schema, error) {
+	c := NewCompiler()
+	if err := c.AddResource(url, strings.NewReader(schema)); err != nil {
+		return nil, err
+	}
+	return c.Compile(ctx, url)
+}
+
+// ResourceLimits returns an independent copy of the compiled resource policy.
+func (s *Schema) ResourceLimits() *Limits {
+	if s.limits == nil {
+		return nil
+	}
+	limits := *s.limits
+	return &limits
+}
+
+func (s *Schema) recordPatternCost(expression *regexp.Regexp, cost int) {
+	if cost == 0 {
+		return
+	}
+	if s.patternCosts == nil {
+		s.patternCosts = make(map[*regexp.Regexp]int)
+	}
+	s.patternCosts[expression] = cost
+}
+
+// Validate validates the given json data, against the json-schema.
+//
+// Returned error can be *ValidationError.
+func (s *Schema) Validate(r io.Reader) error {
+	return s.ValidateContext(context.Background(), r)
+}
+
+// ValidateContext validates JSON from r with cancellation and the compiled limits.
+// The reader must independently honor cancellation and bound input bytes.
+func (s *Schema) ValidateContext(ctx context.Context, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	doc, err := DecodeJSON(r)
+	if err != nil {
+		return err
+	}
+	return s.ValidateInterfaceContext(ctx, doc)
+}
+
+// ValidateInterface validates a value decoded with DecodeJSON against this schema.
+func (s *Schema) ValidateInterface(doc interface{}) error {
+	return s.ValidateInterfaceContext(context.Background(), doc)
+}
+
+// ValidateInterfaceContext validates a decoded JSON value with cancellation and the compiled limits.
+func (s *Schema) ValidateInterfaceContext(ctx context.Context, doc interface{}) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			switch r := r.(type) {
-			case InfiniteLoopError, InvalidJSONTypeError:
-				err = r.(error)
+			case InvalidJSONTypeError:
+				err = r
+			case budgetAbort:
+				err = r.err
 			default:
 				panic(r)
 			}
 		}
 	}()
-	if _, err := s.validate(nil, 0, "", v, vloc); err != nil {
-		ve := ValidationError{
-			KeywordLocation:         "",
-			AbsoluteKeywordLocation: s.Location,
-			InstanceLocation:        vloc,
-			Message:                 fmt.Sprintf("doesn't validate with %s", s.Location),
-		}
-		return ve.causes(err)
+	b := newBudget(ctx, s.limits)
+	b.validation = true
+	if err := s.validate(doc, b); err != nil {
+		finishSchemaContext(err, s)
+		finishInstanceContext(err)
+		b.spend(0)
+		return err
 	}
+	b.spend(0)
 	return nil
 }
 
 // validate validates given value v with this schema.
-func (s *Schema) validate(scope []schemaRef, vscope int, spath string, v interface{}, vloc string) (result validationResult, err error) {
-	validationError := func(keywordPath string, format string, a ...interface{}) *ValidationError {
-		return &ValidationError{
-			KeywordLocation:         keywordLocation(scope, keywordPath),
-			AbsoluteKeywordLocation: joinPtr(s.Location, keywordPath),
-			InstanceLocation:        vloc,
-			Message:                 fmt.Sprintf(format, a...),
-		}
-	}
-
-	sref := schemaRef{spath, s, false}
-	if err := checkLoop(scope[len(scope)-vscope:], sref); err != nil {
-		panic(err)
-	}
-	scope = append(scope, sref)
-	vscope++
-
-	// populate result
-	switch v := v.(type) {
-	case map[string]interface{}:
-		result.unevalProps = make(map[string]struct{})
-		for pname := range v {
-			result.unevalProps[pname] = struct{}{}
-		}
-	case []interface{}:
-		result.unevalItems = make(map[int]struct{})
-		for i := range v {
-			result.unevalItems[i] = struct{}{}
-		}
-	}
-
-	validate := func(sch *Schema, schPath string, v interface{}, vpath string) error {
-		vloc := vloc
-		if vpath != "" {
-			vloc += "/" + vpath
-		}
-		_, err := sch.validate(scope, 0, schPath, v, vloc)
-		return err
-	}
-
-	validateInplace := func(sch *Schema, schPath string) error {
-		vr, err := sch.validate(scope, vscope, schPath, v, vloc)
-		if err == nil {
-			// update result
-			for pname := range result.unevalProps {
-				if _, ok := vr.unevalProps[pname]; !ok {
-					delete(result.unevalProps, pname)
-				}
-			}
-			for i := range result.unevalItems {
-				if _, ok := vr.unevalItems[i]; !ok {
-					delete(result.unevalItems, i)
-				}
-			}
-		}
-		return err
-	}
-
+func (s *Schema) validate(v interface{}, b *budget) error {
+	b.enter()
+	defer b.leave()
+	b.valueWork(v)
 	if s.Always != nil {
 		if !*s.Always {
-			return result, validationError("", "not allowed")
+			return b.errorf("", "always fail")
 		}
-		return result, nil
+		return nil
+	}
+
+	if s.Ref != nil {
+		if err := s.Ref.validate(v, b); err != nil {
+			finishSchemaContext(err, s.Ref)
+			var refURL string
+			if s.URL == s.Ref.URL {
+				refURL = s.Ref.Ptr
+			} else {
+				refURL = s.Ref.URL + s.Ref.Ptr
+			}
+			return b.errorf("$ref", "doesn't validate with %q", refURL).add(err)
+		}
+
+		// All other properties in a "$ref" object MUST be ignored
+		return nil
 	}
 
 	if len(s.Types) > 0 {
 		vType := jsonType(v)
 		matched := false
 		for _, t := range s.Types {
+			b.spend(1)
 			if vType == t {
 				matched = true
 				break
 			} else if t == "integer" && vType == "number" {
-				num, _ := new(big.Rat).SetString(fmt.Sprint(v))
-				if num.IsInt() {
+				if _, ok := new(big.Int).SetString(b.numberText(v), 10); ok {
 					matched = true
 					break
 				}
 			}
 		}
 		if !matched {
-			return result, validationError("type", "expected %s, but got %s", strings.Join(s.Types, " or "), vType)
+			return b.errorf("type", "expected %s, but got %s", strings.Join(s.Types, " or "), vType)
 		}
 	}
 
 	var errors []error
 
 	if len(s.Constant) > 0 {
-		if !equals(v, s.Constant[0]) {
+		if !b.equal(v, s.Constant[0]) {
 			switch jsonType(s.Constant[0]) {
 			case "object", "array":
-				errors = append(errors, validationError("const", "const failed"))
+				errors = append(errors, b.errorf("const", "const failed"))
 			default:
-				errors = append(errors, validationError("const", "value must be %#v", s.Constant[0]))
+				errors = append(errors, b.errorf("const", "value must be %#v", s.Constant[0]))
 			}
 		}
 	}
@@ -293,387 +248,43 @@ func (s *Schema) validate(scope []schemaRef, vscope int, spath string, v interfa
 	if len(s.Enum) > 0 {
 		matched := false
 		for _, item := range s.Enum {
-			if equals(v, item) {
+			b.spend(1)
+			if b.equal(v, item) {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			errors = append(errors, validationError("enum", "%s", s.enumError))
+			errors = append(errors, b.errorf("enum", "%s", s.enumError))
 		}
 	}
 
-	if s.format != nil && !s.format(v) {
-		var val = v
-		if v, ok := v.(string); ok {
-			val = quote(v)
-		}
-		errors = append(errors, validationError("format", "%v is not valid %s", val, quote(s.Format)))
-	}
-
-	switch v := v.(type) {
-	case map[string]interface{}:
-		if s.MinProperties != -1 && len(v) < s.MinProperties {
-			errors = append(errors, validationError("minProperties", "minimum %d properties allowed, but found %d properties", s.MinProperties, len(v)))
-		}
-		if s.MaxProperties != -1 && len(v) > s.MaxProperties {
-			errors = append(errors, validationError("maxProperties", "maximum %d properties allowed, but found %d properties", s.MaxProperties, len(v)))
-		}
-		if len(s.Required) > 0 {
-			var missing []string
-			for _, pname := range s.Required {
-				if _, ok := v[pname]; !ok {
-					missing = append(missing, quote(pname))
-				}
-			}
-			if len(missing) > 0 {
-				errors = append(errors, validationError("required", "missing properties: %s", strings.Join(missing, ", ")))
-			}
-		}
-
-		for pname, sch := range s.Properties {
-			if pvalue, ok := v[pname]; ok {
-				delete(result.unevalProps, pname)
-				if err := validate(sch, "properties/"+escape(pname), pvalue, escape(pname)); err != nil {
-					errors = append(errors, err)
-				}
-			}
-		}
-
-		if s.PropertyNames != nil {
-			for pname := range v {
-				if err := validate(s.PropertyNames, "propertyNames", pname, escape(pname)); err != nil {
-					errors = append(errors, err)
-				}
-			}
-		}
-
-		if s.RegexProperties {
-			for pname := range v {
-				if !s.regexPropertiesFormat(pname) {
-					errors = append(errors, validationError("", "patternProperty %s is not valid regex", quote(pname)))
-				}
-			}
-		}
-		for pattern, sch := range s.PatternProperties {
-			for pname, pvalue := range v {
-				if pattern.MatchString(pname) {
-					delete(result.unevalProps, pname)
-					if err := validate(sch, "patternProperties/"+escape(pattern.String()), pvalue, escape(pname)); err != nil {
-						errors = append(errors, err)
-					}
-				}
-			}
-		}
-		if s.AdditionalProperties != nil {
-			if allowed, ok := s.AdditionalProperties.(bool); ok {
-				if !allowed && len(result.unevalProps) > 0 {
-					errors = append(errors, validationError("additionalProperties", "additionalProperties %s not allowed", result.unevalPnames()))
-				}
+	formatValid := true
+	if s.format != nil {
+		if s.Format == "regex" && b.limits != nil {
+			pattern, ok := v.(string)
+			if !ok {
+				formatValid = false
 			} else {
-				schema := s.AdditionalProperties.(*Schema)
-				for pname := range result.unevalProps {
-					if pvalue, ok := v[pname]; ok {
-						if err := validate(schema, "additionalProperties", pvalue, escape(pname)); err != nil {
-							errors = append(errors, err)
-						}
-					}
-				}
+				_, _, err := b.regex(pattern)
+				formatValid = err == nil
 			}
-			result.unevalProps = nil
-		}
-		for dname, dvalue := range s.Dependencies {
-			if _, ok := v[dname]; ok {
-				switch dvalue := dvalue.(type) {
-				case *Schema:
-					if err := validateInplace(dvalue, "dependencies/"+escape(dname)); err != nil {
-						errors = append(errors, err)
-					}
-				case []string:
-					for i, pname := range dvalue {
-						if _, ok := v[pname]; !ok {
-							errors = append(errors, validationError("dependencies/"+escape(dname)+"/"+strconv.Itoa(i), "property %s is required, if %s property exists", quote(pname), quote(dname)))
-						}
-					}
-				}
-			}
-		}
-		for dname, dvalue := range s.DependentRequired {
-			if _, ok := v[dname]; ok {
-				for i, pname := range dvalue {
-					if _, ok := v[pname]; !ok {
-						errors = append(errors, validationError("dependentRequired/"+escape(dname)+"/"+strconv.Itoa(i), "property %s is required, if %s property exists", quote(pname), quote(dname)))
-					}
-				}
-			}
-		}
-		for dname, sch := range s.DependentSchemas {
-			if _, ok := v[dname]; ok {
-				if err := validateInplace(sch, "dependentSchemas/"+escape(dname)); err != nil {
-					errors = append(errors, err)
-				}
-			}
-		}
-
-	case []interface{}:
-		if s.MinItems != -1 && len(v) < s.MinItems {
-			errors = append(errors, validationError("minItems", "minimum %d items required, but found %d items", s.MinItems, len(v)))
-		}
-		if s.MaxItems != -1 && len(v) > s.MaxItems {
-			errors = append(errors, validationError("maxItems", "maximum %d items required, but found %d items", s.MaxItems, len(v)))
-		}
-		if s.UniqueItems {
-			if len(v) <= 20 {
-			outer1:
-				for i := 1; i < len(v); i++ {
-					for j := 0; j < i; j++ {
-						if equals(v[i], v[j]) {
-							errors = append(errors, validationError("uniqueItems", "items at index %d and %d are equal", j, i))
-							break outer1
-						}
-					}
-				}
-			} else {
-				m := make(map[uint64][]int)
-				var h maphash.Hash
-			outer2:
-				for i, item := range v {
-					h.Reset()
-					hash(item, &h)
-					k := h.Sum64()
-					if err != nil {
-						panic(err)
-					}
-					arr, ok := m[k]
-					if ok {
-						for _, j := range arr {
-							if equals(v[j], item) {
-								errors = append(errors, validationError("uniqueItems", "items at index %d and %d are equal", j, i))
-								break outer2
-							}
-						}
-					}
-					arr = append(arr, i)
-					m[k] = arr
-				}
-			}
-		}
-
-		// items + additionalItems
-		switch items := s.Items.(type) {
-		case *Schema:
-			for i, item := range v {
-				if err := validate(items, "items", item, strconv.Itoa(i)); err != nil {
-					errors = append(errors, err)
-				}
-			}
-			result.unevalItems = nil
-		case []*Schema:
-			for i, item := range v {
-				if i < len(items) {
-					delete(result.unevalItems, i)
-					if err := validate(items[i], "items/"+strconv.Itoa(i), item, strconv.Itoa(i)); err != nil {
-						errors = append(errors, err)
-					}
-				} else if sch, ok := s.AdditionalItems.(*Schema); ok {
-					delete(result.unevalItems, i)
-					if err := validate(sch, "additionalItems", item, strconv.Itoa(i)); err != nil {
-						errors = append(errors, err)
-					}
-				} else {
-					break
-				}
-			}
-			if additionalItems, ok := s.AdditionalItems.(bool); ok {
-				if additionalItems {
-					result.unevalItems = nil
-				} else if len(v) > len(items) {
-					errors = append(errors, validationError("additionalItems", "only %d items are allowed, but found %d items", len(items), len(v)))
-				}
-			}
-		}
-
-		// prefixItems + items
-		for i, item := range v {
-			if i < len(s.PrefixItems) {
-				delete(result.unevalItems, i)
-				if err := validate(s.PrefixItems[i], "prefixItems/"+strconv.Itoa(i), item, strconv.Itoa(i)); err != nil {
-					errors = append(errors, err)
-				}
-			} else if s.Items2020 != nil {
-				delete(result.unevalItems, i)
-				if err := validate(s.Items2020, "items", item, strconv.Itoa(i)); err != nil {
-					errors = append(errors, err)
-				}
-			} else {
-				break
-			}
-		}
-
-		// contains + minContains + maxContains
-		if s.Contains != nil && (s.MinContains != -1 || s.MaxContains != -1) {
-			matched := 0
-			var causes []error
-			for i, item := range v {
-				if err := validate(s.Contains, "contains", item, strconv.Itoa(i)); err != nil {
-					causes = append(causes, err)
-				} else {
-					matched++
-					if s.ContainsEval {
-						delete(result.unevalItems, i)
-					}
-				}
-			}
-			if s.MinContains != -1 && matched < s.MinContains {
-				errors = append(errors, validationError("minContains", "valid must be >= %d, but got %d", s.MinContains, matched).add(causes...))
-			}
-			if s.MaxContains != -1 && matched > s.MaxContains {
-				errors = append(errors, validationError("maxContains", "valid must be <= %d, but got %d", s.MaxContains, matched))
-			}
-		}
-
-	case string:
-		// minLength + maxLength
-		if s.MinLength != -1 || s.MaxLength != -1 {
-			length := utf8.RuneCount([]byte(v))
-			if s.MinLength != -1 && length < s.MinLength {
-				errors = append(errors, validationError("minLength", "length must be >= %d, but got %d", s.MinLength, length))
-			}
-			if s.MaxLength != -1 && length > s.MaxLength {
-				errors = append(errors, validationError("maxLength", "length must be <= %d, but got %d", s.MaxLength, length))
-			}
-		}
-
-		if s.Pattern != nil && !s.Pattern.MatchString(v) {
-			errors = append(errors, validationError("pattern", "does not match pattern %s", quote(s.Pattern.String())))
-		}
-
-		// contentEncoding + contentMediaType
-		if s.decoder != nil || s.mediaType != nil {
-			decoded := s.ContentEncoding == ""
-			var content []byte
-			if s.decoder != nil {
-				b, err := s.decoder(v)
-				if err != nil {
-					errors = append(errors, validationError("contentEncoding", "value is not %s encoded", s.ContentEncoding))
-				} else {
-					content, decoded = b, true
-				}
-			}
-			if decoded && s.mediaType != nil {
-				if s.decoder == nil {
-					content = []byte(v)
-				}
-				if err := s.mediaType(content); err != nil {
-					errors = append(errors, validationError("contentMediaType", "value is not of mediatype %s", quote(s.ContentMediaType)))
-				}
-			}
-			if decoded && s.ContentSchema != nil {
-				contentJSON, err := unmarshal(bytes.NewReader(content))
-				if err != nil {
-					errors = append(errors, validationError("contentSchema", "value is not valid json"))
-				} else {
-					err := validate(s.ContentSchema, "contentSchema", contentJSON, "")
-					if err != nil {
-						errors = append(errors, err)
-					}
-				}
-			}
-		}
-
-	case json.Number, float32, float64, int, int8, int32, int64, uint, uint8, uint32, uint64:
-		// lazy convert to *big.Rat to avoid allocation
-		var numVal *big.Rat
-		num := func() *big.Rat {
-			if numVal == nil {
-				numVal, _ = new(big.Rat).SetString(fmt.Sprint(v))
-			}
-			return numVal
-		}
-		f64 := func(r *big.Rat) float64 {
-			f, _ := r.Float64()
-			return f
-		}
-		if s.Minimum != nil && num().Cmp(s.Minimum) < 0 {
-			errors = append(errors, validationError("minimum", "must be >= %v but found %v", f64(s.Minimum), v))
-		}
-		if s.ExclusiveMinimum != nil && num().Cmp(s.ExclusiveMinimum) <= 0 {
-			errors = append(errors, validationError("exclusiveMinimum", "must be > %v but found %v", f64(s.ExclusiveMinimum), v))
-		}
-		if s.Maximum != nil && num().Cmp(s.Maximum) > 0 {
-			errors = append(errors, validationError("maximum", "must be <= %v but found %v", f64(s.Maximum), v))
-		}
-		if s.ExclusiveMaximum != nil && num().Cmp(s.ExclusiveMaximum) >= 0 {
-			errors = append(errors, validationError("exclusiveMaximum", "must be < %v but found %v", f64(s.ExclusiveMaximum), v))
-		}
-		if s.MultipleOf != nil {
-			if q := new(big.Rat).Quo(num(), s.MultipleOf); !q.IsInt() {
-				errors = append(errors, validationError("multipleOf", "%v not multipleOf %v", v, f64(s.MultipleOf)))
-			}
+		} else {
+			formatValid = s.format(v)
 		}
 	}
-
-	// $ref + $recursiveRef + $dynamicRef
-	validateRef := func(sch *Schema, refPath string) error {
-		if sch != nil {
-			if err := validateInplace(sch, refPath); err != nil {
-				var url = sch.Location
-				if s.url() == sch.url() {
-					url = sch.loc()
-				}
-				return validationError(refPath, "doesn't validate with %s", quote(url)).causes(err)
-			}
-		}
-		return nil
-	}
-	if err := validateRef(s.Ref, "$ref"); err != nil {
-		errors = append(errors, err)
-	}
-	if s.RecursiveRef != nil {
-		sch := s.RecursiveRef
-		if sch.RecursiveAnchor {
-			// recursiveRef based on scope
-			for _, e := range scope {
-				if e.schema.RecursiveAnchor {
-					sch = e.schema
-					break
-				}
-			}
-		}
-		if err := validateRef(sch, "$recursiveRef"); err != nil {
-			errors = append(errors, err)
-		}
-	}
-	if s.DynamicRef != nil {
-		sch := s.DynamicRef
-		if s.dynamicRefAnchor != "" && sch.DynamicAnchor == s.dynamicRefAnchor {
-			// dynamicRef based on scope
-			for i := len(scope) - 1; i >= 0; i-- {
-				sr := scope[i]
-				if sr.discard {
-					break
-				}
-				for _, da := range sr.schema.dynamicAnchors {
-					if da.DynamicAnchor == s.DynamicRef.DynamicAnchor && da != s.DynamicRef {
-						sch = da
-						break
-					}
-				}
-			}
-		}
-		if err := validateRef(sch, "$dynamicRef"); err != nil {
-			errors = append(errors, err)
-		}
+	if !formatValid {
+		errors = append(errors, b.errorf("format", "%q is not valid %q", v, s.Format))
 	}
 
-	if s.Not != nil && validateInplace(s.Not, "not") == nil {
-		errors = append(errors, validationError("not", "not failed"))
+	if s.Not != nil && s.Not.validate(v, b) == nil {
+		errors = append(errors, b.errorf("not", "not failed"))
 	}
 
 	for i, sch := range s.AllOf {
-		schPath := "allOf/" + strconv.Itoa(i)
-		if err := validateInplace(sch, schPath); err != nil {
-			errors = append(errors, validationError(schPath, "allOf failed").add(err))
+		b.spend(1)
+		if err := sch.validate(v, b); err != nil {
+			errors = append(errors, b.errorf("allOf/"+strconv.Itoa(i), "allOf failed").add(err))
 		}
 	}
 
@@ -681,14 +292,16 @@ func (s *Schema) validate(scope []schemaRef, vscope int, spath string, v interfa
 		matched := false
 		var causes []error
 		for i, sch := range s.AnyOf {
-			if err := validateInplace(sch, "anyOf/"+strconv.Itoa(i)); err == nil {
+			b.spend(1)
+			if err := sch.validate(v, b); err == nil {
 				matched = true
+				break
 			} else {
-				causes = append(causes, err)
+				causes = append(causes, addContext("", strconv.Itoa(i), err))
 			}
 		}
 		if !matched {
-			errors = append(errors, validationError("anyOf", "anyOf failed").add(causes...))
+			errors = append(errors, b.errorf("anyOf", "anyOf failed").add(causes...))
 		}
 	}
 
@@ -696,95 +309,288 @@ func (s *Schema) validate(scope []schemaRef, vscope int, spath string, v interfa
 		matched := -1
 		var causes []error
 		for i, sch := range s.OneOf {
-			if err := validateInplace(sch, "oneOf/"+strconv.Itoa(i)); err == nil {
+			b.spend(1)
+			if err := sch.validate(v, b); err == nil {
 				if matched == -1 {
 					matched = i
 				} else {
-					errors = append(errors, validationError("oneOf", "valid against schemas at indexes %d and %d", matched, i))
+					errors = append(errors, b.errorf("oneOf", "valid against schemas at indexes %d and %d", matched, i))
 					break
 				}
 			} else {
-				causes = append(causes, err)
+				causes = append(causes, addContext("", strconv.Itoa(i), err))
 			}
 		}
 		if matched == -1 {
-			errors = append(errors, validationError("oneOf", "oneOf failed").add(causes...))
+			errors = append(errors, b.errorf("oneOf", "oneOf failed").add(causes...))
 		}
 	}
 
-	// if + then + else
 	if s.If != nil {
-		err := validateInplace(s.If, "if")
-		// "if" leaves dynamic scope
-		scope[len(scope)-1].discard = true
-		if err == nil {
+		if s.If.validate(v, b) == nil {
 			if s.Then != nil {
-				if err := validateInplace(s.Then, "then"); err != nil {
-					errors = append(errors, validationError("then", "if-then failed").add(err))
+				if err := s.Then.validate(v, b); err != nil {
+					errors = append(errors, b.errorf("then", "if-then failed").add(err))
 				}
 			}
 		} else {
 			if s.Else != nil {
-				if err := validateInplace(s.Else, "else"); err != nil {
-					errors = append(errors, validationError("else", "if-else failed").add(err))
+				if err := s.Else.validate(v, b); err != nil {
+					errors = append(errors, b.errorf("else", "if-else failed").add(err))
 				}
 			}
 		}
-		// restore dynamic scope
-		scope[len(scope)-1].discard = false
 	}
 
-	for _, ext := range s.Extensions {
-		if err := ext.Validate(ValidationContext{result, validate, validateInplace, validationError}, v); err != nil {
+	switch v := v.(type) {
+	case map[string]interface{}:
+		if s.MinProperties != -1 && len(v) < s.MinProperties {
+			errors = append(errors, b.errorf("minProperties", "minimum %d properties allowed, but found %d properties", s.MinProperties, len(v)))
+		}
+		if s.MaxProperties != -1 && len(v) > s.MaxProperties {
+			errors = append(errors, b.errorf("maxProperties", "maximum %d properties allowed, but found %d properties", s.MaxProperties, len(v)))
+		}
+		if len(s.Required) > 0 {
+			var missing []string
+			for _, pname := range s.Required {
+				b.spend(1)
+				if _, ok := v[pname]; !ok {
+					b.spend(len(pname))
+					missing = append(missing, pname)
+				}
+			}
+			if len(missing) > 0 {
+				errors = append(errors, b.requiredError(missing))
+			}
+		}
+
+		var additionalProps map[string]struct{}
+		if s.AdditionalProperties != nil {
+			additionalProps = make(map[string]struct{}, len(v))
+			for pname := range v {
+				b.spend(1)
+				additionalProps[pname] = struct{}{}
+			}
+		}
+
+		if len(s.Properties) > 0 {
+			for pname, pschema := range s.Properties {
+				b.spend(1)
+				if pvalue, ok := v[pname]; ok {
+					delete(additionalProps, pname)
+					if err := pschema.validate(pvalue, b); err != nil {
+						name := b.escape(pname)
+						errors = append(errors, addContext(name, b.joinPtr("properties", name), err))
+					}
+				}
+			}
+		}
+
+		if s.PropertyNames != nil {
+			for pname := range v {
+				b.spend(1)
+				if err := s.PropertyNames.validate(pname, b); err != nil {
+					errors = append(errors, addContext(b.escape(pname), "propertyNames", err))
+				}
+			}
+		}
+
+		if s.RegexProperties {
+			for pname := range v {
+				b.spend(1)
+				if _, _, err := b.regex(pname); err != nil {
+					errors = append(errors, b.errorf("", "patternProperty %q is not valid regex", pname))
+				}
+			}
+		}
+		for pattern, pschema := range s.PatternProperties {
+			b.spend(1)
+			cost := s.patternCosts[pattern]
+			for pname, pvalue := range v {
+				if b.match(pattern, cost, pname) {
+					delete(additionalProps, pname)
+					if err := pschema.validate(pvalue, b); err != nil {
+						errors = append(errors, addContext(b.escape(pname), b.joinPtr("patternProperties", b.escape(pattern.String())), err))
+					}
+				}
+			}
+		}
+		if s.AdditionalProperties != nil {
+			if _, ok := s.AdditionalProperties.(bool); ok {
+				if len(additionalProps) != 0 {
+					pnames := make([]string, 0)
+					for pname := range additionalProps {
+						b.spend(1)
+						pnames = append(pnames, strconv.Quote(b.detail(pname)))
+						if b.limits != nil && len(pnames) == maxDiagnosticNames && len(additionalProps) > maxDiagnosticNames {
+							break
+						}
+					}
+					errors = append(errors, b.errorf("additionalProperties", "additionalProperties %s not allowed", strings.Join(pnames, ", ")))
+				}
+			} else {
+				schema := s.AdditionalProperties.(*Schema)
+				for pname := range additionalProps {
+					b.spend(1)
+					if pvalue, ok := v[pname]; ok {
+						if err := schema.validate(pvalue, b); err != nil {
+							errors = append(errors, addContext(b.escape(pname), "additionalProperties", err))
+						}
+					}
+				}
+			}
+		}
+		for dname, dvalue := range s.Dependencies {
+			b.spend(1)
+			if _, ok := v[dname]; ok {
+				switch dvalue := dvalue.(type) {
+				case *Schema:
+					if err := dvalue.validate(v, b); err != nil {
+						errors = append(errors, addContext("", b.joinPtr("dependencies", b.escape(dname)), err))
+					}
+				case []string:
+					for i, pname := range dvalue {
+						b.spend(1)
+						if _, ok := v[pname]; !ok {
+							errors = append(errors, b.errorf(b.joinPtr(b.joinPtr("dependencies", b.escape(dname)), strconv.Itoa(i)), "property %q is required, if %q property exists", pname, dname))
+						}
+					}
+				}
+			}
+		}
+
+	case []interface{}:
+		if s.MinItems != -1 && len(v) < s.MinItems {
+			errors = append(errors, b.errorf("minItems", "minimum %d items allowed, but found %d items", s.MinItems, len(v)))
+		}
+		if s.MaxItems != -1 && len(v) > s.MaxItems {
+			errors = append(errors, b.errorf("maxItems", "maximum %d items allowed, but found %d items", s.MaxItems, len(v)))
+		}
+		if s.UniqueItems {
+			if first, second, ok := b.duplicate(v); ok {
+				errors = append(errors, b.errorf("uniqueItems", "items at index %d and %d are equal", first, second))
+			}
+		}
+		switch items := s.Items.(type) {
+		case *Schema:
+			for i, item := range v {
+				b.spend(1)
+				if err := items.validate(item, b); err != nil {
+					errors = append(errors, addContext(strconv.Itoa(i), "items", err))
+				}
+			}
+		case []*Schema:
+			if additionalItems, ok := s.AdditionalItems.(bool); ok {
+				if !additionalItems && len(v) > len(items) {
+					errors = append(errors, b.errorf("additionalItems", "only %d items are allowed, but found %d items", len(items), len(v)))
+				}
+			}
+			for i, item := range v {
+				b.spend(1)
+				if i < len(items) {
+					if err := items[i].validate(item, b); err != nil {
+						errors = append(errors, addContext(strconv.Itoa(i), "items/"+strconv.Itoa(i), err))
+					}
+				} else if sch, ok := s.AdditionalItems.(*Schema); ok {
+					if err := sch.validate(item, b); err != nil {
+						errors = append(errors, addContext(strconv.Itoa(i), "additionalItems", err))
+					}
+				} else {
+					break
+				}
+			}
+		}
+		if s.Contains != nil {
+			matched := false
+			var causes []error
+			for i, item := range v {
+				b.spend(1)
+				if err := s.Contains.validate(item, b); err != nil {
+					causes = append(causes, addContext(strconv.Itoa(i), "", err))
+				} else {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				errors = append(errors, b.errorf("contains", "contains failed").add(causes...))
+			}
+		}
+
+	case string:
+		if s.MinLength != -1 || s.MaxLength != -1 {
+			length := utf8.RuneCount([]byte(v))
+			if s.MinLength != -1 && length < s.MinLength {
+				errors = append(errors, b.errorf("minLength", "length must be >= %d, but got %d", s.MinLength, length))
+			}
+			if s.MaxLength != -1 && length > s.MaxLength {
+				errors = append(errors, b.errorf("maxLength", "length must be <= %d, but got %d", s.MaxLength, length))
+			}
+		}
+		if s.Pattern != nil && !b.match(s.Pattern, s.patternCosts[s.Pattern], v) {
+			errors = append(errors, b.errorf("pattern", "does not match pattern %q", s.Pattern))
+		}
+
+		decoded := s.ContentEncoding == ""
+		var content []byte
+		if s.decoder != nil {
+			decodedBytes, err := s.decoder(v)
+			if err != nil {
+				errors = append(errors, b.errorf("contentEncoding", "%q is not %s encoded", v, s.ContentEncoding))
+			} else {
+				content, decoded = decodedBytes, true
+			}
+		}
+		if decoded && s.mediaType != nil {
+			if s.decoder == nil {
+				content = []byte(v)
+			}
+			if err := s.mediaType(content); err != nil {
+				errors = append(errors, b.errorf("contentMediaType", "value is not of mediatype %q", s.ContentMediaType))
+			}
+		}
+
+	case json.Number, float64, int, int32, int64:
+		num := b.number(v)
+		if num == nil && (s.Minimum != nil || s.ExclusiveMinimum != nil || s.Maximum != nil || s.ExclusiveMaximum != nil || s.MultipleOf != nil) {
+			panic(InvalidJSONTypeError("number outside supported range"))
+		}
+		if s.Minimum != nil && num.Cmp(s.Minimum) < 0 {
+			errors = append(errors, b.errorf("minimum", "must be >= %v but found %v", s.Minimum, v))
+		}
+		if s.ExclusiveMinimum != nil && num.Cmp(s.ExclusiveMinimum) <= 0 {
+			errors = append(errors, b.errorf("exclusiveMinimum", "must be > %v but found %v", s.ExclusiveMinimum, v))
+		}
+		if s.Maximum != nil && num.Cmp(s.Maximum) > 0 {
+			errors = append(errors, b.errorf("maximum", "must be <= %v but found %v", s.Maximum, v))
+		}
+		if s.ExclusiveMaximum != nil && num.Cmp(s.ExclusiveMaximum) >= 0 {
+			errors = append(errors, b.errorf("exclusiveMaximum", "must be < %v but found %v", s.ExclusiveMaximum, v))
+		}
+		if s.MultipleOf != nil {
+			if q := new(big.Float).Quo(num, s.MultipleOf); !q.IsInt() {
+				errors = append(errors, b.errorf("multipleOf", "%v not multipleOf %v", v, s.MultipleOf))
+			}
+		}
+	}
+
+	for name, cs := range s.Extensions {
+		b.spend(1)
+		validate := s.extensions[name]
+		if err := validate(ValidationContext{budget: b}, cs, v); err != nil {
 			errors = append(errors, err)
 		}
 	}
 
-	// unevaluatedProperties + unevaluatedItems
-	switch v := v.(type) {
-	case map[string]interface{}:
-		if s.UnevaluatedProperties != nil {
-			for pname := range result.unevalProps {
-				if pvalue, ok := v[pname]; ok {
-					if err := validate(s.UnevaluatedProperties, "unevaluatedProperties", pvalue, escape(pname)); err != nil {
-						errors = append(errors, err)
-					}
-				}
-			}
-			result.unevalProps = nil
-		}
-	case []interface{}:
-		if s.UnevaluatedItems != nil {
-			for i := range result.unevalItems {
-				if err := validate(s.UnevaluatedItems, "unevaluatedItems", v[i], strconv.Itoa(i)); err != nil {
-					errors = append(errors, err)
-				}
-			}
-			result.unevalItems = nil
-		}
-	}
-
+	b.spend(0)
 	switch len(errors) {
 	case 0:
-		return result, nil
+		return nil
 	case 1:
-		return result, errors[0]
+		return errors[0]
 	default:
-		return result, validationError("", "").add(errors...) // empty message, used just for wrapping
+		return b.errorf("", "validation failed").add(errors...)
 	}
-}
-
-type validationResult struct {
-	unevalProps map[string]struct{}
-	unevalItems map[int]struct{}
-}
-
-func (vr validationResult) unevalPnames() string {
-	pnames := make([]string, 0, len(vr.unevalProps))
-	for pname := range vr.unevalProps {
-		pnames = append(pnames, quote(pname))
-	}
-	return strings.Join(pnames, ", ")
 }
 
 // jsonType returns the json type of given value v.
@@ -796,7 +602,7 @@ func jsonType(v interface{}) string {
 		return "null"
 	case bool:
 		return "boolean"
-	case json.Number, float32, float64, int, int8, int32, int64, uint, uint8, uint32, uint64:
+	case json.Number, float64, int, int32, int64:
 		return "number"
 	case string:
 		return "string"
@@ -809,7 +615,11 @@ func jsonType(v interface{}) string {
 }
 
 // equals tells if given two json values are equal or not.
-func equals(v1, v2 interface{}) bool {
+func (b *budget) equal(v1, v2 interface{}) bool {
+	b.enter()
+	defer b.leave()
+	b.valueWork(v1)
+	b.valueWork(v2)
 	v1Type := jsonType(v1)
 	if v1Type != jsonType(v2) {
 		return false
@@ -821,7 +631,7 @@ func equals(v1, v2 interface{}) bool {
 			return false
 		}
 		for i := range arr1 {
-			if !equals(arr1[i], arr2[i]) {
+			if !b.equal(arr1[i], arr2[i]) {
 				return false
 			}
 		}
@@ -833,7 +643,7 @@ func equals(v1, v2 interface{}) bool {
 		}
 		for k, v1 := range obj1 {
 			if v2, ok := obj2[k]; ok {
-				if !equals(v1, v2) {
+				if !b.equal(v1, v2) {
 					return false
 				}
 			} else {
@@ -842,59 +652,20 @@ func equals(v1, v2 interface{}) bool {
 		}
 		return true
 	case "number":
-		num1, _ := new(big.Rat).SetString(fmt.Sprint(v1))
-		num2, _ := new(big.Rat).SetString(fmt.Sprint(v2))
+		num1 := b.number(v1)
+		num2 := b.number(v2)
+		if num1 == nil || num2 == nil {
+			return v1 == v2
+		}
 		return num1.Cmp(num2) == 0
 	default:
 		return v1 == v2
 	}
 }
 
-func hash(v interface{}, h *maphash.Hash) {
-	switch v := v.(type) {
-	case nil:
-		h.WriteByte(0)
-	case bool:
-		h.WriteByte(1)
-		if v {
-			h.WriteByte(1)
-		} else {
-			h.WriteByte(0)
-		}
-	case json.Number, float32, float64, int, int8, int32, int64, uint, uint8, uint32, uint64:
-		h.WriteByte(2)
-		num, _ := new(big.Rat).SetString(fmt.Sprint(v))
-		h.Write(num.Num().Bytes())
-		h.Write(num.Denom().Bytes())
-	case string:
-		h.WriteByte(3)
-		h.WriteString(v)
-	case []interface{}:
-		h.WriteByte(4)
-		for _, item := range v {
-			hash(item, h)
-		}
-	case map[string]interface{}:
-		h.WriteByte(5)
-		props := make([]string, 0, len(v))
-		for prop := range v {
-			props = append(props, prop)
-		}
-		sort.Slice(props, func(i, j int) bool {
-			return props[i] < props[j]
-		})
-		for _, prop := range props {
-			hash(prop, h)
-			hash(v[prop], h)
-		}
-	default:
-		panic(InvalidJSONTypeError(fmt.Sprintf("%T", v)))
-	}
-}
-
 // escape converts given token to valid json-pointer token
 func escape(token string) string {
-	token = strings.ReplaceAll(token, "~", "~0")
-	token = strings.ReplaceAll(token, "/", "~1")
+	token = strings.Replace(token, "~", "~0", -1)
+	token = strings.Replace(token, "/", "~1", -1)
 	return url.PathEscape(token)
 }

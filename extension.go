@@ -1,116 +1,81 @@
+// Copyright 2017 Santhosh Kumar Tekuri. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 package jsonschema
 
-// ExtCompiler compiles custom keyword(s) into ExtSchema.
-type ExtCompiler interface {
-	// Compile compiles the custom keywords in schema m and returns its compiled representation.
+import "context"
+
+// Extension is used to define additional keywords to standard jsonschema.
+// An extension can implement more than one keyword.
+//
+// Extensions are registered in Compiler.Extensions map.
+type Extension struct {
+	// Meta captures the metaschema for the new keywords.
+	// This is used to validate the schema before calling Compile.
+	Meta *Schema
+
+	// Compile compiles the schema m and returns its compiled representation.
 	// if the schema m does not contain the keywords defined by this extension,
 	// compiled representation nil should be returned.
-	Compile(ctx CompilerContext, m map[string]interface{}) (ExtSchema, error)
-}
+	Compile func(ctx CompilerContext, m map[string]interface{}) (interface{}, error)
 
-// ExtSchema is schema representation of custom keyword(s)
-type ExtSchema interface {
-	// Validate validates the json value v with this ExtSchema.
-	// Returned error must be *ValidationError.
-	Validate(ctx ValidationContext, v interface{}) error
+	// Validate validates the json value v with compiled representation s.
+	// This is called only when compiled representation is not nil. Returned
+	// error must be *ValidationError
+	Validate func(ctx ValidationContext, s interface{}, v interface{}) error
 }
-
-type extension struct {
-	meta     *Schema
-	compiler ExtCompiler
-}
-
-// RegisterExtension registers custom keyword(s) into this compiler.
-//
-// name is extension name, used only to avoid name collisions.
-// meta captures the metaschema for the new keywords.
-// This is used to validate the schema before calling ext.Compile.
-func (c *Compiler) RegisterExtension(name string, meta *Schema, ext ExtCompiler) {
-	c.extensions[name] = extension{meta, ext}
-}
-
-// CompilerContext ---
 
 // CompilerContext provides additional context required in compiling for extension.
 type CompilerContext struct {
-	c     *Compiler
-	r     *resource
-	stack []schemaRef
-	res   *resource
+	c      *Compiler
+	r      *resource
+	base   string
+	budget *budget
 }
 
-// Compile compiles given value at ptr into *Schema. This is useful in implementing
-// keyword like allOf/not/patternProperties.
-//
-// schPath is the relative-json-pointer to the schema to be compiled from parent schema.
-//
-// applicableOnSameInstance tells whether current schema and the given schema
-// are applied on same instance value. this is used to detect infinite loop in schema.
-func (ctx CompilerContext) Compile(schPath string, applicableOnSameInstance bool) (*Schema, error) {
-	var stack []schemaRef
-	if applicableOnSameInstance {
-		stack = ctx.stack
+// Compile compiles given value v into *Schema. This is useful in implementing
+// keyword like allOf/oneOf
+func (ctx CompilerContext) Compile(c context.Context, v interface{}) (*Schema, error) {
+	if err := c.Err(); err != nil {
+		panic(budgetAbort{err})
 	}
-	return ctx.c.compileRef(ctx.r, stack, schPath, ctx.res, ctx.r.url+ctx.res.floc+"/"+schPath)
+	return ctx.c.compile(context.WithValue(c, budgetKey{}, ctx.budget), ctx.r, nil, ctx.base, v)
 }
 
 // CompileRef compiles the schema referenced by ref uri
-//
-// refPath is the relative-json-pointer to ref.
-//
-// applicableOnSameInstance tells whether current schema and the given schema
-// are applied on same instance value. this is used to detect infinite loop in schema.
-func (ctx CompilerContext) CompileRef(ref string, refPath string, applicableOnSameInstance bool) (*Schema, error) {
-	var stack []schemaRef
-	if applicableOnSameInstance {
-		stack = ctx.stack
+func (ctx CompilerContext) CompileRef(c context.Context, ref string) (*Schema, error) {
+	if err := c.Err(); err != nil {
+		panic(budgetAbort{err})
 	}
-	return ctx.c.compileRef(ctx.r, stack, refPath, ctx.res, ref)
+	b, _ := split(ctx.base)
+	return ctx.c.compileRef(context.WithValue(c, budgetKey{}, ctx.budget), ctx.r, b, ref)
 }
-
-// ValidationContext ---
 
 // ValidationContext provides additional context required in validating for extension.
-type ValidationContext struct {
-	result          validationResult
-	validate        func(sch *Schema, schPath string, v interface{}, vpath string) error
-	validateInplace func(sch *Schema, schPath string) error
-	validationError func(keywordPath string, format string, a ...interface{}) *ValidationError
-}
-
-// EvaluatedProp marks given property of object as evaluated.
-func (ctx ValidationContext) EvaluatedProp(prop string) {
-	delete(ctx.result.unevalProps, prop)
-}
-
-// EvaluatedItem marks given index of array as evaluated.
-func (ctx ValidationContext) EvaluatedItem(index int) {
-	delete(ctx.result.unevalItems, index)
-}
+type ValidationContext struct{ budget *budget }
 
 // Validate validates schema s with value v. Extension must use this method instead of
 // *Schema.ValidateInterface method. This will be useful in implementing keywords like
 // allOf/oneOf
-//
-// spath is relative-json-pointer to s
-// vpath is relative-json-pointer to v.
-func (ctx ValidationContext) Validate(s *Schema, spath string, v interface{}, vpath string) error {
-	if vpath == "" {
-		return ctx.validateInplace(s, spath)
+func (ctx ValidationContext) Validate(s *Schema, v interface{}) error {
+	if ctx.budget == nil {
+		return s.validate(v, newBudget(context.Background(), nil))
 	}
-	return ctx.validate(s, spath, v, vpath)
+	return s.validate(v, ctx.budget)
 }
 
-// Error used to construct validation error by extensions.
-//
-// keywordPath is relative-json-pointer to keyword.
-func (ctx ValidationContext) Error(keywordPath string, format string, a ...interface{}) *ValidationError {
-	return ctx.validationError(keywordPath, format, a...)
+// Error used to construct validation error by extensions. schemaPtr is relative json pointer.
+func (ctx ValidationContext) Error(schemaPtr string, format string, a ...interface{}) *ValidationError {
+	if ctx.budget == nil {
+		return validationErrorf(schemaPtr, format, a...)
+	}
+	return ctx.budget.errorf(schemaPtr, format, a...)
 }
 
 // Group is used by extensions to group multiple errors as causes to parent error.
 // This is useful in implementing keywords like allOf where each schema specified
-// in allOf can result a validationError.
+// in allOf can result a validationErrorf.
 func (ValidationError) Group(parent *ValidationError, causes ...error) error {
 	return parent.add(causes...)
 }
